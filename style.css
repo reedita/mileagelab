@@ -466,3 +466,10 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border);
     .app input, .app select, .auth-form input { font-size: 16px !important; } /* stops iOS zooming */
     .btn { margin-bottom: 8px; }
 }
+.app-logo {
+    width: 90px;
+    height: 90px;
+    object-fit: contain;
+    display: block;
+    margin: 0 auto 15px;
+}
