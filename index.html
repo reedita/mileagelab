@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="theme-color" content="#0F1214">
 
     <title>Welcome to MileageLab</title>
@@ -13,12 +13,24 @@
 
     <link rel="stylesheet" href="style.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="app.js" defer></script>
 </head>
 
 <body>
 
-    <main class="auth-layout">
+    <section id="welcome" aria-label="Welcome to MileageLab">
+        <canvas id="scene" aria-hidden="true"></canvas>
+        <button type="button" id="skip">Skip intro</button>
+        <div class="welcome-end">
+            <h1 class="sr-only">MileageLab</h1>
+            <p>Every kilometre tells a story.</p>
+            <div><button type="button" id="goSignup">Create an Account</button>
+            <button type="button" id="goLogin">Log In</button></div>
+        </div>
+    </section>
+
+    <main class="auth-layout hidden">
 
         <!-- LEFT: BRANDING -->
         <section class="brand-panel">
@@ -80,6 +92,7 @@
         <section class="auth-panel">
 
             <div class="auth-container">
+                <button type="button" class="text-button" id="toWelcome">Back to welcome</button>
 
                 <div class="mobile-brand">
                     <span class="brand-icon">M</span>

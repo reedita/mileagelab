@@ -15,6 +15,24 @@ const showLogin = document.getElementById("showLogin");
 const forgotLink = document.getElementById("forgotLink");
 const backToLogin = document.getElementById("backToLogin");
 
+// SUPABASE CONFIGURATION
+
+const SUPABASE_URL = "https://vzmonfaxduvhiobubpja.supabase.co";
+const SUPABASE_KEY = "sb_publishable_fYEVULInfVVPWguwfw3vjA_XACgjqNJ";
+
+const supabaseClient = window.supabase.createClient(
+    SUPABASE_URL,
+    SUPABASE_KEY
+);
+supabaseClient.auth.onAuthStateChange(event => {
+    if (event !== "PASSWORD_RECOVERY") return;
+    setTimeout(async () => {
+        const password = prompt("Type a new password (8+ characters)");
+        if (!password) return;
+        const { error } = await supabaseClient.auth.updateUser({ password });
+        alert(error ? error.message : "Password changed.");
+    });
+});
 // SWITCH BETWEEN FORMS
 function showForm(formToShow) {
     [loginForm, signupForm, forgotForm].forEach(form => {
@@ -74,7 +92,9 @@ function displayMessage(message, isError = false) {
 }
 
 // SIGN IN
-loginForm.addEventListener("submit", event => {
+
+// SIGN IN
+loginForm.addEventListener("submit", async event => {
     event.preventDefault();
 
     const email = document.getElementById("loginEmail").value.trim();
@@ -85,11 +105,36 @@ loginForm.addEventListener("submit", event => {
         return;
     }
 
-    enterApp();
+    const submitButton = loginForm.querySelector('button[type="submit"]');
+    if (submitButton) submitButton.disabled = true;
+
+    displayMessage("Logging in...");
+
+    try {
+        const { data, error } = await supabaseClient.auth.signInWithPassword({
+            email,
+            password
+        });
+
+        if (error) throw error;
+
+        displayMessage("Login successful!");
+
+        // Open MileageLab after successful authentication.
+        enterApp();
+
+    } catch (error) {
+        displayMessage(error.message || "Login failed. Please try again.", true);
+    } finally {
+        if (submitButton) submitButton.disabled = false;
+    }
 });
 
+
 // SIGN UP
-signupForm.addEventListener("submit", event => {
+
+// SIGN UP
+signupForm.addEventListener("submit", async event => {
     event.preventDefault();
 
     const name = document.getElementById("signupName").value.trim();
@@ -103,26 +148,54 @@ signupForm.addEventListener("submit", event => {
     }
 
     if (password.length < 8) {
-        displayMessage(
-            "Your password must contain at least 8 characters.",
-            true
-        );
+        displayMessage("Your password must contain at least 8 characters.", true);
         return;
     }
 
     if (password !== confirmPassword) {
-        displayMessage(
-            "Your passwords do not match. Please try again.",
-            true
-        );
+        displayMessage("Your passwords do not match. Please try again.", true);
         return;
     }
 
-    enterApp();
+    const submitButton = signupForm.querySelector('button[type="submit"]');
+    if (submitButton) submitButton.disabled = true;
+
+    displayMessage("Creating your account...");
+
+    try {
+        const { data, error } = await supabaseClient.auth.signUp({
+            email,
+            password,
+            options: {
+                data: {
+                    full_name: name
+                }
+            }
+        });
+
+        if (error) throw error;
+
+        if (data.session) {
+            displayMessage("Account created successfully!");
+            enterApp();
+        } else {
+            displayMessage(
+                "Account created! Please check your email and verify your account before logging in."
+            );
+            signupForm.reset();
+        }
+
+    } catch (error) {
+        displayMessage(error.message || "Could not create your account.", true);
+    } finally {
+        if (submitButton) submitButton.disabled = false;
+    }
 });
 
+
+
 // FORGOT PASSWORD
-forgotForm.addEventListener("submit", event => {
+forgotForm.addEventListener("submit", async event => {
     event.preventDefault();
 
     const email = document.getElementById("resetEmail").value.trim();
@@ -132,10 +205,27 @@ forgotForm.addEventListener("submit", event => {
         return;
     }
 
-    displayMessage(
-        "Your email address is ready. Password recovery will be connected later."
-    );
+    try {
+        displayMessage("Sending password reset email...");
+
+        const { error } = await supabaseClient.auth.resetPasswordForEmail(email, {
+            redirectTo: window.location.origin
+        });
+
+        if (error) throw error;
+
+        displayMessage(
+            "If an account exists with this email, a password reset link will be sent."
+        );
+
+    } catch (error) {
+        displayMessage(
+            error.message || "Could not send the password reset email.",
+            true
+        );
+    }
 });
+
 
 /* ================= APP ================= */
 const KEY = "mileagelab-v1";
@@ -163,40 +253,36 @@ const eco = k => k > 0 ? `${num(conv(k))} ${db.set.eco}` : "–";
 const dist = km => `${num(km / DF(), 1)} ${db.set.dist}`;
 const vol = l => `${num(l / VF())} ${db.set.vol}`;
 
-function save() {
+let userId = null;
+function keepLocal() {
     try { localStorage.setItem(KEY, JSON.stringify(db)); }
-    catch { alert("Could not save. Browser storage may be full or blocked."); }
+    catch { alert("Could not save in this browser."); }
 }
-const car = () => db.vehicles.find(v => v.id === db.active) || db.vehicles[0];
-const mine = (list, v = car()) => db[list].filter(r => v && r.vid === v.id);
-
-/* Full-to-full mileage, with data checks */
-function analyse(v = car()) {
-    const rows = mine("fuel", v).sort((a, b) => a.date.localeCompare(b.date) || a.odo - b.odo);
-    const segs = [], issues = {};
-    let start = null, litres = 0, bad = false, prev = null;
-    for (const r of rows) {
-        const why = [];
-        if (!(r.odo > 0 && r.qty > 0 && r.price > 0 && r.total > 0)) why.push("incomplete");
-        if (prev && r.odo <= prev.odo) why.push("odometer did not increase");
-        if (v.tank > 0 && r.qty > v.tank * 1.05) why.push("more than tank capacity");
-        if (r.qty && r.price && Math.abs(r.qty * r.price - r.total) > r.total * 0.02) why.push("total does not match");
-        if (why.length) issues[r.id] = why.join(", ");
-        if (r.missed) start = null;
-        if (why.some(w => w !== "total does not match")) bad = true;
-        litres += r.qty;
-        if (r.type === "Full tank") {
-            if (start && !bad && r.odo > start.odo)
-                segs.push({ from: start.date, date: r.date, km: r.odo - start.odo, l: litres,
-                    k: (r.odo - start.odo) / litres, cond: r.cond, dash: r.dash });
-            start = r; litres = 0; bad = false;
-        }
-        prev = r;
-    }
-    const k = sum(segs.map(s => s.km)) / sum(segs.map(s => s.l)) || 0;
-    const n = Object.keys(issues).length;
-    const confidence = segs.length >= 5 && !n ? "High" : segs.length >= 2 ? "Medium" : "Low";
-    return { rows, segs, issues, k, confidence };
+function save() {
+    if (userId) { db.owner = userId; db.unsynced = true; }
+    keepLocal();
+    cloudSave();
+}
+async function cloudSave() {
+    if (!userId) return;
+    const { error } = await supabaseClient.from("app_data")
+        .upsert({ user_id: userId, data: db, updated_at: new Date().toISOString() });
+    if (error) return console.error("Cloud save failed:", error.message);
+    db.unsynced = false;
+    keepLocal();
+}
+async function cloudLoad() {
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) return;
+    const id = session.user.id;
+    const { data, error } = await supabaseClient.from("app_data")
+        .select("data").eq("user_id", id).maybeSingle();
+    if (error) return alert("Could not load your data: " + error.message);
+    if (db.owner && db.owner !== id) db = blank();   // someone else's records
+    userId = id;
+    if (data && !db.unsynced) db = { ...blank(), ...data.data };
+    save();
+    render();
 }
 const spend = v => [...mine("fuel", v).map(r => ({ date: r.date, cat: "Fuel", amount: r.total, odo: r.odo })),
     ...mine("expenses", v).map(e => ({ date: e.date, cat: e.cat, amount: e.amount, odo: e.odo }))];
@@ -297,12 +383,12 @@ const VIEWS = {
         const conds = CONDS.map(c => [c, eco(avg(a.segs.filter(s => s.cond === c).map(s => s.k)))]);
         const last = a.segs.at(-1), before = avg(a.segs.slice(0, -1).map(s => s.k));
         const change = before ? (last.k / before - 1) * 100 : 0;
-        const next = avg(a.segs.slice(-3).map(s => s.k));
+        const next = a.segs.length >= 3 ? avg(a.segs.slice(-3).map(s => s.k)) : NaN; // needs 3 intervals
         return `<div class="grid">
             ${stat("Actual mileage", eco(a.k), a.k ? `<span class="badge">Measured</span> ${a.confidence} confidence` : "Log two full-tank refills to measure this.")}
             ${stat("This month", total(m), `Today ${total(today())}<br>This year ${total(y)}`)}
             ${stat("Running cost", money(perKm(v) * DF()), `per ${db.set.dist}<br>Average ${money(daily)} a day, ${money(daily * 30.44)} a month, ${money(daily * 365)} a year`)}
-            ${stat("Predicted next", eco(next), '<span class="badge est">Estimated</span> from your last 3 full tanks' + (v.base ? `<br>Manufacturer: ${eco(v.base)}` : ""))}</div>
+            ${stat("Predicted next", eco(next), '<span class="badge est">Estimated</span> average of your last 3 full tanks (needs at least 3)' + (v.base ? `<br>Manufacturer: ${eco(v.base)}` : ""))}</div>
             ${Math.abs(change) >= 10 ? card("Mileage change", `Your latest tank was ${num(Math.abs(change), 1)}% ${change > 0 ? "better" : "worse"} than before (km/L). Check your modifications, servicing and driving conditions.`) : ""}
             <div class="grid">${card("Mileage trend", '<canvas id="trend"></canvas>')}${card("Expense breakdown", '<canvas id="pie"></canvas>' + table(["Category","Total"], [...new Set(all.map(s => s.cat))].map(c => [esc(c), money(sum(all.filter(s => s.cat === c).map(s => s.amount)))])))}</div>
             ${card("Dashboard vs actual", table(["Date","Actual","Dashboard","Difference"], a.segs.filter(s => s.dash).map(s => [esc(s.date), eco(s.k), eco(s.dash), num((conv(s.dash) / conv(s.k) - 1) * 100, 1) + "%"]), "Add dashboard mileage to a full-tank refill to compare."))}
@@ -366,12 +452,53 @@ function download(name, text) {
 const cell = v => { let s = String(v ?? ""); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
 
 function enterApp() {
+    $("#welcome")?.classList.add("hidden");
     $(".auth-layout").classList.add("hidden");
     $("#app").classList.remove("hidden");
     render();
+    cloudLoad();
 }
-$("#signOut").onclick = () => { $("#app").classList.add("hidden"); $(".auth-layout").classList.remove("hidden"); document.querySelectorAll(".auth-form").forEach(f => f.reset()); };
-$("#vehicle").onchange = e => { db.active = e.target.value; editing = null; save(); render(); };
+
+
+// CHECK EXISTING LOGIN SESSION
+async function checkLoginSession() {
+    try {
+        const { data, error } = await supabaseClient.auth.getSession();
+
+        if (error) throw error;
+
+        if (data.session) {
+            enterApp();
+        } else {
+            $("#app").classList.add("hidden");
+            $(".auth-layout").classList.remove("hidden");
+        }
+
+    } catch (error) {
+        console.error("Session check failed:", error);
+        $(".auth-layout").classList.remove("hidden");
+    }
+}
+
+// Run the session check when the page loads.
+checkLoginSession();
+
+// SIGN OUT
+$("#signOut").onclick = async () => {
+    const { error } = await supabaseClient.auth.signOut();
+
+    if (error) {
+        alert("Could not sign out: " + error.message);
+        return;
+    }
+
+    $("#app").classList.add("hidden");
+    $(".auth-layout").classList.remove("hidden");
+
+    document.querySelectorAll(".auth-form").forEach(f => f.reset());
+
+    showForm(loginForm);
+};
 
 $("#app").addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b) return;
@@ -430,3 +557,152 @@ $("#app").addEventListener("change", e => {
         }).catch(() => alert("That file is not a MileageLab backup."));
     }
 });
+
+/* ================= WELCOME ANIMATION ================= */
+(() => {
+    const box = $("#welcome"), canvas = $("#scene"), ctx = canvas.getContext("2d");
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const DRIVE = 3600, END = 5200;
+    let W, H, S, road, targets = [], puffs = [], start, frame, finished = false;
+
+    // one soft puff, drawn once and reused
+    const puff = document.createElement("canvas");
+    puff.width = puff.height = 32;
+    const p = puff.getContext("2d"), g = p.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, "rgba(225,230,235,.9)"); g.addColorStop(1, "rgba(225,230,235,0)");
+    p.fillStyle = g; p.fillRect(0, 0, 32, 32);
+
+    function setup() {
+        const dpr = Math.min(devicePixelRatio || 1, 2);
+        W = box.clientWidth; H = box.clientHeight;
+        canvas.width = W * dpr; canvas.height = H * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        S = Math.min(W * .72 / 400, H * .2 / 110, 1.35);   // car scale
+        road = H * .62;
+        // sample the letters into points
+        const off = document.createElement("canvas"), o = off.getContext("2d");
+        off.width = W; off.height = H;
+        word(o, "#fff");
+        const data = o.getImageData(0, 0, off.width, off.height).data, step = W < 600 ? 4 : 6;
+        targets = [];
+        for (let y = 0; y < off.height; y += step)
+            for (let x = 0; x < off.width; x += step)
+                if (data[(y * off.width + x) * 4 + 3] > 128) targets.push({ x, y });
+        targets.sort((a, b) => a.x - b.x);
+        puffs = [];
+    }
+
+    function word(c, color) {
+        c.textAlign = "center"; c.textBaseline = "middle"; c.fillStyle = color;
+        let size = Math.min(W * .14, 120, H * .16);
+        c.font = `700 ${size}px "Space Grotesk", sans-serif`;
+        const wide = c.measureText("MILEAGELAB").width;
+        if (wide > W * .9) c.font = `700 ${size * W * .9 / wide}px "Space Grotesk", sans-serif`;
+        c.fillText("MILEAGELAB", W / 2, H * .3);
+    }
+
+    const carX = t => { const k = Math.min(t / DRIVE, 1); return -220 * S + (W / 2 + 220 * S) * (1 - Math.pow(1 - k, 3)); };
+
+    function wheel(x, angle) {
+        ctx.save(); ctx.translate(x, -28);
+        ctx.fillStyle = "#050607"; ctx.beginPath(); ctx.arc(0, 0, 30, 0, 7); ctx.fill();
+        ctx.rotate(angle);
+        ctx.strokeStyle = "#AEB6BC"; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(0, 0, 19, 0, 7);
+        for (let i = 0; i < 5; i++) { ctx.moveTo(0, 0); ctx.lineTo(19 * Math.cos(i * 1.2566), 19 * Math.sin(i * 1.2566)); }
+        ctx.stroke(); ctx.restore();
+    }
+
+    function car(x, t) {
+        const moving = t < DRIVE, bob = moving ? Math.sin(t / 45) * 1.2 : 0;
+        ctx.save(); ctx.translate(x, road); ctx.scale(S, S);
+        ctx.fillStyle = "rgba(0,0,0,.6)"; ctx.beginPath(); ctx.ellipse(0, 4, 205, 8, 0, 0, 7); ctx.fill();
+        // headlight beam
+        const beam = ctx.createLinearGradient(190, 0, 390, 0);
+        beam.addColorStop(0, "rgba(255,214,140,.28)"); beam.addColorStop(1, "rgba(255,214,140,0)");
+        ctx.fillStyle = beam; ctx.beginPath(); ctx.moveTo(192, -52); ctx.lineTo(390, -70); ctx.lineTo(390, 0); ctx.fill();
+        ctx.translate(0, bob);
+        const paint = ctx.createLinearGradient(0, -110, 0, -20);
+        paint.addColorStop(0, "#59636B"); paint.addColorStop(.55, "#242A30"); paint.addColorStop(1, "#101316");
+        ctx.fillStyle = paint; ctx.beginPath();
+        ctx.moveTo(-196, -26); ctx.lineTo(-198, -68); ctx.lineTo(-160, -72);
+        ctx.bezierCurveTo(-100, -108, -30, -118, 30, -102);
+        ctx.lineTo(90, -72); ctx.bezierCurveTo(140, -68, 185, -60, 198, -46);
+        ctx.lineTo(196, -24); ctx.lineTo(162, -22);
+        ctx.arc(125, -28, 37, 0, Math.PI, true);
+        ctx.lineTo(-88, -22);
+        ctx.arc(-125, -28, 37, 0, Math.PI, true);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = "#FFB020"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(-190, -56); ctx.bezierCurveTo(-60, -64, 80, -64, 188, -50); ctx.stroke();
+        ctx.fillStyle = "#0B0E11"; ctx.beginPath();
+        ctx.moveTo(-118, -76); ctx.bezierCurveTo(-70, -104, -15, -108, 28, -96); ctx.lineTo(72, -73); ctx.fill();
+        ctx.fillStyle = "#FFE2A8"; ctx.fillRect(176, -55, 18, 5);
+        ctx.fillStyle = "#FF4A2E"; ctx.fillRect(-197, -64, 9, 8);
+        const angle = (x + 220 * S) / (30 * S);   // rolls without slipping
+        wheel(-125, angle); wheel(125, angle);
+        ctx.restore();
+    }
+
+    function draw(t) {
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = "#14181B"; ctx.fillRect(0, road, W, 1);
+        ctx.fillStyle = "#3A3326";
+        const x = carX(t);
+        for (let i = 0; i < W; i += 90) ctx.fillRect(i, road + 16 * S, 40, 2);
+
+        // smoke: each puff leaves the exhaust and drifts to its place in a letter
+        const want = Math.floor(targets.length * Math.min(Math.max(t - 500, 0) / (DRIVE - 300), 1));
+        while (puffs.length < want) {
+            const to = targets[puffs.length];
+            puffs.push({ to, born: t, x: x - 198 * S, y: road - 30 * S, bend: (Math.random() - .5) * 90 });
+        }
+        for (const q of puffs) {
+            const k = Math.min((t - q.born) / 1300, 1), e = k * k * (3 - 2 * k), swirl = Math.sin(k * Math.PI) * q.bend;
+            const size = (W < 600 ? 9 : 14) + Math.sin(k * Math.PI) * 26;
+            ctx.globalAlpha = .18 + .32 * e;
+            ctx.drawImage(puff, q.x + (q.to.x - q.x) * e + swirl - size / 2, q.y + (q.to.y - q.y) * e + swirl * .5 - size / 2, size, size);
+        }
+        // trailing exhaust behind the car
+        if (t < DRIVE) for (let i = 1; i < 14; i++) {
+            const size = (12 + i * 6) * S;
+            ctx.globalAlpha = .2 * (1 - i / 14) * (1 - t / DRIVE);
+            ctx.drawImage(puff, x - (198 + i * 17) * S - size / 2, road - (30 + i * 2 + Math.sin(t / 130 + i) * 5) * S - size / 2, size, size);
+        }
+        ctx.globalAlpha = Math.min(Math.max((t - DRIVE) / (END - DRIVE), 0), 1) * .85;
+        word(ctx, "#F4F6F7");
+        ctx.globalAlpha = 1;
+        car(x, t);
+    }
+
+    function finish() {
+        cancelAnimationFrame(frame); finished = true;
+        draw(END); box.classList.add("done");
+    }
+    function tick(now) {
+        start ??= now;
+        if (now - start >= END) return finish();   // loop stops here
+        draw(now - start);
+        frame = requestAnimationFrame(tick);
+    }
+    function open(form) {
+        finish(); box.classList.add("hidden");
+        $(".auth-layout").classList.remove("hidden");
+        showForm(form);
+    }
+
+    $("#skip").onclick = () => { finish(); $("#goSignup").focus(); };
+    $("#goSignup").onclick = () => open(signupForm);
+    $("#goLogin").onclick = () => open(loginForm);
+    $("#toWelcome").onclick = () => { $(".auth-layout").classList.add("hidden"); box.classList.remove("hidden"); setup(); finish(); };
+    addEventListener("resize", () => { if (!box.classList.contains("hidden")) { setup(); if (finished) draw(END); } });
+
+    const font = document.fonts ? Promise.race([document.fonts.load('700 80px "Space Grotesk"'), new Promise(r => setTimeout(r, 1200))]) : Promise.resolve();
+    font.catch(() => {}).then(() => {
+        setup();
+        if (finished) draw(END);
+        else if (still) finish();
+        else frame = requestAnimationFrame(tick);
+    });
+    if (box.classList.contains("hidden")) return;
+})();
