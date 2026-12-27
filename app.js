@@ -20,11 +20,16 @@ const backToLogin = document.getElementById("backToLogin");
 const SUPABASE_URL = "https://vzmonfaxduvhiobubpja.supabase.co";
 const SUPABASE_KEY = "sb_publishable_fYEVULInfVVPWguwfw3vjA_XACgjqNJ";
 
+if (!window.supabase) {
+    document.body.textContent = "MileageLab could not load. Check your internet and reload.";
+    throw new Error("Supabase library missing");
+}
 const supabaseClient = window.supabase.createClient(
     SUPABASE_URL,
     SUPABASE_KEY
 );
 supabaseClient.auth.onAuthStateChange(event => {
+    if (event === "SIGNED_OUT") return setTimeout(() => leaveApp());
     if (event !== "PASSWORD_RECOVERY") return;
     setTimeout(async () => {
         const password = prompt("Type a new password (8+ characters)");
@@ -232,7 +237,7 @@ const KEY = "mileagelab-v1";
 const blank = () => ({ vehicles: [], fuel: [], expenses: [], mods: [], active: "",
     set: { currency: "BDT", dist: "km", vol: "L", eco: "km/L", price: 0 } });
 let db = blank();
-try { db = Object.assign(blank(), JSON.parse(localStorage.getItem(KEY)) || {}); } catch {}
+// data is loaded after login, see loadAccount()
 let tab = "Dashboard", editing = null, charts = [];
 
 const $ = s => document.querySelector(s);
@@ -253,45 +258,158 @@ const eco = k => k > 0 ? `${num(conv(k))} ${db.set.eco}` : "–";
 const dist = km => `${num(km / DF(), 1)} ${db.set.dist}`;
 const vol = l => `${num(l / VF())} ${db.set.vol}`;
 
-let userId = null;
+/* ===== STORAGE: each account has its own copy, changes are merged ===== */
+const LISTS = ["vehicles", "fuel", "expenses", "mods"];
+let userId = null, queue = Promise.resolve();
+const userKey = () => KEY + ":" + userId;
+const read = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
+
+// Combine two copies: newest version of each record wins, deleted stays deleted
+function merge(a, b) {
+    const out = { ...blank(), ...a, ...b };
+    out.deleted = [...new Set([...(a.deleted || []), ...(b.deleted || [])])];
+    for (const list of LISTS) {
+        const byId = new Map();
+        for (const r of [...(a[list] || []), ...(b[list] || [])]) {
+            if (!byId.has(r.id) || (r.t || 0) >= (byId.get(r.id).t || 0)) byId.set(r.id, r);
+        }
+        out[list] = [...byId.values()].filter(r => !out.deleted.includes(r.id));
+    }
+    out.set = (b.setAt || 0) > (a.setAt || 0) ? b.set : a.set || b.set;
+    out.setAt = Math.max(a.setAt || 0, b.setAt || 0);
+    return out;
+}
+function loadAccount() {
+    let data = merge({}, read(userKey()) || blank());
+    const old = read(KEY);   // data saved before accounts had separate copies
+    if (old && (!old.owner || old.owner === userId)) {
+        data = { ...merge(old, data), pending: true };
+        localStorage.setItem(userKey(), JSON.stringify(data));
+        localStorage.removeItem(KEY);
+    }
+    return data;
+}
 function keepLocal() {
-    try { localStorage.setItem(KEY, JSON.stringify(db)); }
-    catch { alert("Could not save in this browser."); }
+    if (!userId) return;
+    try {
+        db = merge(read(userKey()) || {}, db);
+        localStorage.setItem(userKey(), JSON.stringify(db));
+    } catch { alert("Could not save in this browser."); }
+}
+function syncNote(text) {
+    let el = $("#sync");
+    if (!el) {
+        el = document.createElement("p");
+        el.id = "sync"; el.className = "note"; el.setAttribute("role", "status");
+        $("#nav").before(el);
+    }
+    el.textContent = text;
 }
 function save() {
-    if (userId) { db.owner = userId; db.unsynced = true; }
+    db.pending = true;
     keepLocal();
     cloudSave();
 }
-async function cloudSave() {
-    if (!userId) return;
-    const { error } = await supabaseClient.from("app_data")
-        .upsert({ user_id: userId, data: db, updated_at: new Date().toISOString() });
-    if (error) return console.error("Cloud save failed:", error.message);
-    db.unsynced = false;
+// Saves run one at a time: read the cloud, merge, then write
+function cloudSave() {
+    queue = queue.then(syncNow).catch(() => syncNote("Saved on this device, not yet synced."));
+}
+async function syncNow() {
+    const id = userId;
+    if (!id) return;
+    const { data, error } = await supabaseClient.from("app_data").select("data").eq("user_id", id).maybeSingle();
+    if (error) throw error;
+    if (userId !== id) return;
+    const snapshot = () => JSON.stringify([LISTS.map(l => db[l]), db.set]);
+    const before = snapshot();
+    db = merge(data?.data || {}, db);
+    const changed = snapshot() !== before, sent = snapshot();
+    const { pending, ...payload } = db;
+    const result = await supabaseClient.from("app_data")
+        .upsert({ user_id: id, data: payload, updated_at: new Date().toISOString() });
+    if (result.error) throw result.error;
+    if (userId !== id) return;
+    if (snapshot() === sent) db.pending = false;
     keepLocal();
+    syncNote("All changes synced.");
+    if (changed) render();
 }
-async function cloudLoad() {
-    const { data: { session } } = await supabaseClient.auth.getSession();
-    if (!session) return;
-    const id = session.user.id;
-    const { data, error } = await supabaseClient.from("app_data")
-        .select("data").eq("user_id", id).maybeSingle();
-    if (error) return alert("Could not load your data: " + error.message);
-    if (db.owner && db.owner !== id) db = blank();   // someone else's records
-    userId = id;
-    if (data && !db.unsynced) db = { ...blank(), ...data.data };
-    save();
+addEventListener("online", cloudSave);
+addEventListener("storage", e => {   // another tab saved something
+    if (!userId || e.key !== userKey() || !e.newValue) return;
+    db = merge(JSON.parse(e.newValue), db);
     render();
+});
+
+const car = () => db.vehicles.find(v => v.id === db.active) || db.vehicles[0];
+const mine = (list, v = car()) => db[list].filter(r => v && r.vid === v.id);
+
+/* Full-to-full mileage, with data checks */
+function analyse(v = car()) {
+    const rows = mine("fuel", v).sort((a, b) => a.date.localeCompare(b.date) || a.odo - b.odo);
+    const segs = [], issues = {};
+    let start = null, litres = 0, bad = false, prev = null;
+    for (const r of rows) {
+        const why = [];
+        if (!(r.odo > 0 && r.qty > 0 && r.price > 0 && r.total > 0)) why.push("incomplete");
+        if (prev && r.odo <= prev.odo) why.push("odometer did not increase");
+        if (v.tank > 0 && r.qty > v.tank * 1.05) why.push("more than tank capacity");
+        if (r.qty && r.price && Math.abs(r.qty * r.price - r.total) > r.total * 0.02) why.push("total does not match");
+        if (why.length) issues[r.id] = why.join(", ");
+        if (r.missed) start = null;
+        if (why.some(w => w !== "total does not match")) bad = true;
+        litres += r.qty;
+        if (r.type === "Full tank") {
+            if (start && !bad && r.odo > start.odo)
+                segs.push({ from: start.date, date: r.date, km: r.odo - start.odo, l: litres,
+                    k: (r.odo - start.odo) / litres, cond: r.cond, dash: r.dash });
+            start = r; litres = 0; bad = false;
+        }
+        prev = r;
+    }
+    const k = sum(segs.map(s => s.km)) / sum(segs.map(s => s.l)) || 0;
+    const n = Object.keys(issues).length;
+    const confidence = segs.length >= 5 && !n ? "High" : segs.length >= 2 ? "Medium" : "Low";
+    return { rows, segs, issues, k, confidence };
 }
+$("#vehicle").onchange = e => { db.active = e.target.value; editing = null; save(); render(); };
 const spend = v => [...mine("fuel", v).map(r => ({ date: r.date, cat: "Fuel", amount: r.total, odo: r.odo })),
     ...mine("expenses", v).map(e => ({ date: e.date, cat: e.cat, amount: e.amount, odo: e.odo }))];
-function perKm(v) {
-    const odo = spend(v).map(s => s.odo).filter(o => o > 0);
-    const km = Math.max(...odo) - Math.min(...odo);
-    return km > 0 ? sum(spend(v).map(s => s.amount)) / km : NaN;
+function perKm(v, from = "", to = "9999") {
+    const inside = r => r.date >= from && r.date <= to;
+    const fills = mine("fuel", v).filter(r => r.odo > 0 && inside(r)).sort((a, b) => a.odo - b.odo);
+    if (fills.length < 2) return NaN;
+    const km = fills.at(-1).odo - fills[0].odo;
+    // the first fill only starts the count, so its cost is left out
+    return km > 0 ? (sum(spend(v).filter(inside).map(s => s.amount)) - fills[0].total) / km : NaN;
 }
 
+/* Compare chosen vehicles over the dates they all have records for */
+let chosen = null;
+function compareCard() {
+    if (db.vehicles.length < 2) return card("Compare vehicles", '<p class="note">Add at least two vehicles.</p>');
+    const ids = chosen || db.vehicles.slice(0, 2).map(v => v.id);
+    const list = db.vehicles.filter(v => ids.includes(v.id));
+    const boxes = db.vehicles.map(v => `<label class="check"><input type="checkbox" data-cmp="${esc(v.id)}" ${ids.includes(v.id) ? "checked" : ""}>${esc(v.name)}</label>`).join("");
+    const done = body => card("Compare vehicles", boxes + body);
+    if (list.length < 2) return done('<p class="note">Tick at least two vehicles.</p>');
+    const dates = list.map(v => spend(v).map(s => s.date).sort());
+    if (dates.some(d => !d.length)) return done('<p class="note">Every ticked vehicle needs records.</p>');
+    const from = dates.map(d => d[0]).sort().at(-1), to = dates.map(d => d.at(-1)).sort()[0];
+    const days = (new Date(to) - new Date(from)) / 864e5 + 1;
+    if (!(days >= 7)) return done('<p class="note">These vehicles need at least 7 days of records in the same period.</p>');
+    const rows = list.map(v => {
+        const segs = analyse(v).segs.filter(s => s.from >= from && s.date <= to);
+        const k = sum(segs.map(s => s.km)) / sum(segs.map(s => s.l));
+        const all = spend(v).filter(s => s.date >= from && s.date <= to);
+        const total = sum(all.map(s => s.amount));
+        return [esc(v.name), k > 0 ? eco(k) : "Not enough data", k > 0 ? num(100 / k) : "–",
+            money(sum(all.filter(s => s.cat === "Fuel").map(s => s.amount))),
+            money(total / days * 30.44), money(total / days * 365), money(perKm(v, from, to) * DF())];
+    });
+    return done(`<p class="note">Logged records only, ${from} to ${to}. Monthly and yearly figures are projections.</p>`
+        + table(["Vehicle","Mileage","L/100 km","Fuel spent","Per month","Per year",`Cost/${db.set.dist}`], rows));
+}
 /* Record forms: [key, label, type, options] */
 const CONDS = ["Mixed", "City", "Highway"];
 const FORMS = {
@@ -349,7 +467,8 @@ const CALC = {
         return total > 0 && isFinite(total) ? `<span class="badge est">Estimated</span><br>Fuel: ${vol(litres)}<br>Cost: ${money(total)}<br>Per ${db.set.dist}: ${money(total / d.km)}` : "Enter all values.";
     },
     trip(d) {
-        const logged = avg(analyse().segs.filter(s => s.cond === d.cond).map(s => s.k));
+        const logged = d.source === "Logged mileage"
+            ? avg(analyse().segs.filter(s => s.cond === d.cond).map(s => s.k)) : 0;
         const k = logged || toKmpl(+d.m) * { City: 0.85, Highway: 1.1, Mixed: 1 }[d.cond];
         const km = d.km * DF() * (d.way === "Round trip" ? 2 : 1), litres = km / k, total = litres / VF() * d.p;
         if (!(total > 0 && isFinite(total))) return "Enter all values.";
@@ -408,7 +527,7 @@ const VIEWS = {
         const d = `Distance (${db.set.dist})`, e = `Mileage (${db.set.eco})`, p = `Price per ${db.set.vol}`;
         return `<div class="grid">${calc("economy","Fuel economy",[["km",d],["l",`Fuel used (${db.set.vol})`],["method","How was it measured?","",["Full tank to full tank","Rough figures"]]])}
             ${calc("cost","Fuel cost",[["km",d],["m",e,m],["p",p,price()]])}
-            ${calc("trip","Trip cost",[["km",`One-way ${d.toLowerCase()}`],["m",e,m],["p",p,price()],["way","Journey","",["One way","Round trip"]],["cond","Driving","",CONDS],["people","Passengers sharing",1]])}
+            ${calc("trip","Trip cost",[["km",`One-way ${d.toLowerCase()}`],["m",e,m],["p",p,price()],["way","Journey","",["One way","Round trip"]],["cond","Driving","",CONDS],["people","Passengers sharing",1],["source","Mileage to use","",["What I typed","Logged mileage"]]])}
             ${calc("tyre","Tyre size",[["ow","Original width (mm)",185],["oa","Original aspect (%)",65],["or","Original rim (inch)",15],["nw","New width (mm)",195],["na","New aspect (%)",65],["nr","New rim (inch)",15]])}</div>`;
     },
     Garage() {
@@ -416,7 +535,7 @@ const VIEWS = {
         const modRows = car() ? mine("mods").map(m => {
             const b = avg(a.segs.filter(s => s.date <= m.date).map(s => s.k)), c = avg(a.segs.filter(s => s.from >= m.date).map(s => s.k));
             return [esc(m.date), esc(m.desc), eco(b), eco(c), b && c ? num((c / b - 1) * 100, 1) + "% km/L" : "Needs more data", actions("mods", m)]; }) : [];
-        return form("vehicles") + card("Compare vehicles", table(["Vehicle","Mileage","L/100 km","Spent",`Cost/${db.set.dist}`,""],
+        return form("vehicles") + compareCard() + card("Your vehicles", table(["Vehicle","Mileage","L/100 km","Spent",`Cost/${db.set.dist}`,""],
             db.vehicles.map(v => { const k = analyse(v).k; return [esc(`${v.name} ${v.brand} ${v.model} ${v.year || ""}`), eco(k || v.base) + (k ? "" : " (manufacturer)"), num(100 / (k || v.base)), money(sum(spend(v).map(s => s.amount))), money(perKm(v) * DF()), actions("vehicles", v)]; })))
             + calc("savings","Fuel savings, A vs B",[["a",`Mileage A (${db.set.eco})`, a && a.k ? +conv(a.k).toFixed(2) : ""],["b",`Mileage B (${db.set.eco})`],["km",`Distance a month (${db.set.dist})`],["p",`Price per ${db.set.vol}`,price()]])
             + (car() ? form("mods") + card("Modifications", table(["Date","Description","Before","After","Change",""], modRows)) : "");
@@ -442,7 +561,11 @@ function render() {
         charts.push(new Chart($("#pie"), { type: "bar", data: { labels: cats, datasets: [{ label: db.set.currency, data: cats.map(c => sum(all.filter(s => s.cat === c).map(s => s.amount))), backgroundColor: "#FFB020" }] } }));
     }
 }
-function runCalc(f) { f.querySelector(".out").innerHTML = CALC[f.dataset.calc](Object.fromEntries(new FormData(f))); }
+function runCalc(f) {
+    const negative = [...f.querySelectorAll("input[type=number]")].some(i => +i.value < 0);
+    f.querySelector(".out").innerHTML = negative ? "Numbers cannot be negative."
+        : CALC[f.dataset.calc](Object.fromEntries(new FormData(f)));
+}
 
 function download(name, text) {
     const a = document.createElement("a");
@@ -452,53 +575,38 @@ function download(name, text) {
 const cell = v => { let s = String(v ?? ""); if (/^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
 
 function enterApp() {
-    $("#welcome")?.classList.add("hidden");
-    $(".auth-layout").classList.add("hidden");
-    $("#app").classList.remove("hidden");
-    render();
-    cloudLoad();
+    supabaseClient.auth.getSession().then(({ data: { session } }) => {
+        if (!session) return;
+        userId = session.user.id;
+        db = loadAccount();
+        $("#welcome")?.classList.add("hidden");
+        $(".auth-layout").classList.add("hidden");
+        $("#app").classList.remove("hidden");
+        render();
+        cloudSave();
+    });
 }
-
-
-// CHECK EXISTING LOGIN SESSION
-async function checkLoginSession() {
-    try {
-        const { data, error } = await supabaseClient.auth.getSession();
-
-        if (error) throw error;
-
-        if (data.session) {
-            enterApp();
-        } else {
-            $("#app").classList.add("hidden");
-            $(".auth-layout").classList.remove("hidden");
-        }
-
-    } catch (error) {
-        console.error("Session check failed:", error);
-        $(".auth-layout").classList.remove("hidden");
-    }
-}
-
-// Run the session check when the page loads.
-checkLoginSession();
-
-// SIGN OUT
-$("#signOut").onclick = async () => {
-    const { error } = await supabaseClient.auth.signOut();
-
-    if (error) {
-        alert("Could not sign out: " + error.message);
-        return;
-    }
-
+function leaveApp() {
+    if (!userId) return;
+    if (!db.pending) localStorage.removeItem(userKey());   // keep only unsynced work
+    userId = null; db = blank(); tab = "Dashboard"; editing = null; chosen = null;
+    charts.forEach(c => c.destroy()); charts = [];
+    $("#view").innerHTML = ""; $("#vehicle").innerHTML = ""; $("#sync")?.remove();
     $("#app").classList.add("hidden");
     $(".auth-layout").classList.remove("hidden");
-
     document.querySelectorAll(".auth-form").forEach(f => f.reset());
-
     showForm(loginForm);
+}
+
+// If already signed in, go straight to the app
+enterApp();
+
+$("#signOut").onclick = async () => {
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) return alert("Could not sign out: " + error.message);
+    leaveApp();
 };
+$("#vehicle").onchange = e => { db.active = e.target.value; editing = null; save(); render(); };
 
 $("#app").addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b) return;
@@ -507,8 +615,9 @@ $("#app").addEventListener("click", e => {
     else if (d.edit) { editing = { list: d.edit, id: d.id }; render(); $(`[data-list="${d.edit}"]`).scrollIntoView(); }
     else if ("cancel" in d) { editing = null; render(); }
     else if (d.del && confirm(d.del === "vehicles" ? "Delete this vehicle and all its records?" : "Delete this record?")) {
-        db[d.del] = db[d.del].filter(r => r.id !== d.id);
-        if (d.del === "vehicles") ["fuel","expenses","mods"].forEach(l => db[l] = db[l].filter(r => r.vid !== d.id));
+        const gone = [d.id, ...(d.del === "vehicles" ? ["fuel","expenses","mods"].flatMap(l => db[l].filter(r => r.vid === d.id).map(r => r.id)) : [])];
+        db.deleted = [...(db.deleted || []), ...gone];
+        LISTS.forEach(l => db[l] = db[l].filter(r => !gone.includes(r.id)));
         editing = null; save(); render();
     }
     else if (d.csv) {
@@ -526,6 +635,9 @@ $("#app").addEventListener("submit", e => {
     const rec = { id: old?.id || uid(), vid: old?.vid || car()?.id };
     for (const [key, , type = "text"] of FORMS[list]) {
         const el = f.elements[key], raw = el.value.trim();
+        if (el.required && !raw) return alert("Please fill in every required box.");
+        if (key === "date" && raw > today()) return alert("The date cannot be in the future.");
+        if (old && type !== "checkbox" && type !== "select" && el.value === el.defaultValue) { rec[key] = old[key]; continue; }
         if (type === "checkbox") rec[key] = el.checked;
         else if (type === "eco") rec[key] = raw > 0 ? toKmpl(+raw) : 0;
         else if (["number","dist","vol","price"].includes(type)) rec[key] = (+raw || 0) * (key === "year" ? 1 : factor(type));
@@ -536,6 +648,9 @@ $("#app").addEventListener("submit", e => {
         else if (!rec.qty && rec.price) rec.qty = rec.total / rec.price;
         else if (!rec.price && rec.qty) rec.price = rec.total / rec.qty;
     }
+    if (list === "fuel" && !(rec.odo > 0 && rec.qty > 0 && rec.price > 0)) return alert("Enter the odometer and any two of quantity, price and total.");
+    if (list === "expenses" && !(rec.amount > 0)) return alert("The amount must be more than zero.");
+    rec.t = Date.now();
     if (old) db[list][db[list].indexOf(old)] = rec; else db[list].push(rec);
     if (list === "vehicles") db.active = rec.id;
     editing = null; save(); render();
@@ -544,15 +659,28 @@ $("#app").addEventListener("input", e => { const f = e.target.closest("[data-cal
 
 $("#app").addEventListener("change", e => {
     const t = e.target, key = t.dataset.set;
+    if (t.dataset.cmp) {
+        chosen = [...document.querySelectorAll("[data-cmp]:checked")].map(b => b.dataset.cmp);
+        return render();
+    }
     if (key) {
-        db.set[key] = key === "price" ? (+t.value || 0) / VF() : t.value;
+        db.set[key] = key === "price" ? Math.max(0, +t.value || 0) / VF() : t.value;
+        db.setAt = Date.now();
         save(); render();
     } else if (t.id === "restore" && t.files[0]) {
         t.files[0].text().then(text => {
             const data = JSON.parse(text);
-            if (!["vehicles","fuel","expenses","mods"].every(k => Array.isArray(data[k]))) throw 0;
+            const good = (r, l) => r && typeof r.id === "string" && (l === "vehicles" ? typeof r.name === "string"
+                : typeof r.date === "string" && data.vehicles.some(v => v && v.id === r.vid)
+                && ["odo","qty","price","total","amount"].every(k => r[k] === undefined || (Number.isFinite(r[k]) && r[k] >= 0)));
+            if (!LISTS.every(l => Array.isArray(data[l]) && data[l].every(r => good(r, l)))) throw 0;
             if (!confirm("Replace all current data with this backup?")) return;
-            db = { ...blank(), ...data, set: { ...blank().set, ...data.set } };
+            const now = Date.now(), ids = new Map(data.vehicles.map(v => [v.id, uid()]));
+            const next = { ...blank(), set: { ...blank().set, ...data.set }, setAt: now,
+                deleted: [...(db.deleted || []), ...LISTS.flatMap(l => db[l].map(r => r.id))] };
+            LISTS.forEach(l => next[l] = data[l].map(r => l === "vehicles"
+                ? { ...r, id: ids.get(r.id), t: now } : { ...r, id: uid(), vid: ids.get(r.vid), t: now }));
+            db = next;
             save(); render();
         }).catch(() => alert("That file is not a MileageLab backup."));
     }
@@ -699,10 +827,10 @@ $("#app").addEventListener("change", e => {
 
     const font = document.fonts ? Promise.race([document.fonts.load('700 80px "Space Grotesk"'), new Promise(r => setTimeout(r, 1200))]) : Promise.resolve();
     font.catch(() => {}).then(() => {
+        if (box.classList.contains("hidden")) return;
         setup();
         if (finished) draw(END);
         else if (still) finish();
         else frame = requestAnimationFrame(tick);
     });
-    if (box.classList.contains("hidden")) return;
 })();
